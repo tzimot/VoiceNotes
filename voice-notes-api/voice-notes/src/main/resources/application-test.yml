@@ -1,0 +1,15 @@
+spring:
+  datasource:
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+  liquibase:
+    enabled: true
+
+app:
+  jwt:
+    secret: "testsupersecretkeymustbeatleast32byteslongforsecurity"
+    access-token-expiration-ms: 60000       # 1 minute
+    refresh-token-expiration-ms: 600000     # 10 minutes

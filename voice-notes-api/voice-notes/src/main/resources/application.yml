@@ -1,0 +1,13 @@
+spring:
+  application:
+    name: voice-notes
+  liquibase:
+    change-log: classpath:/db/changelog/db.changelog-master.xml
+  profiles:
+    active: dev
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:}
+    access-token-expiration-ms: 900000      # 15 minutes (900,000 ms)
+    refresh-token-expiration-ms: 604800000  # 7 days (604,800,000 ms)

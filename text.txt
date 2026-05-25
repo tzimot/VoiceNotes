@@ -1,0 +1,771 @@
+# Voice Input → Text Feature — Spring Boot + Next.js Intern Project
+
+> **Goal:** Build a full-stack, production-shaped **voice-to-text** feature: a Spring Boot service that streams microphone audio from a Next.js client over an authenticated WebSocket, runs it through a Speech-to-Text provider, and streams interim + final transcripts back to the browser in real time.
+>
+> **Outcome:** You should be able to (a) reason about real-time WebSocket pipelines in Spring, (b) build a Next.js feature using Web Audio + AudioWorklet, and (c) ship the whole thing with tests, JWT auth, migrations, Postman, and proper git history.
+>
+> **Reference (your source of truth for style + architecture):**
+> - Backend: `backend/src/main/java/ai/dmclounge/backend/controller/speech/SpeechController.java` and `backend/src/main/java/ai/dmclounge/backend/config/WebSocketConfig.java`
+> - Frontend: `dmclounge-frontend/src/hooks/use-speechToText.ts`, `dmclounge-frontend/src/hooks/use-speechToTextInput.ts`, `dmclounge-frontend/src/components/shared/SpeechToText.tsx`, and `dmclounge-frontend/src/lib/websocket/tenantAwareWebSocket.ts`
+>
+> **Read those files end-to-end before you start.** You are re-implementing the same idea in a clean, standalone repo so you understand every piece.
+
+---
+
+## 0. How to use this document
+
+1. Read top-to-bottom **once** before writing code.
+2. The project has **two tracks** that run in parallel: **Backend (Spring Boot)** and **Frontend (Next.js)**. Phases are interleaved so the system is demoable end-to-end at the end of every phase.
+3. Each phase produces **at most two PRs** (one per track). Both must merge before you start the next phase.
+4. Every Acceptance Checklist box must be ticked before you ask for review.
+5. The engineering rigor — git workflow, code quality, Postman, tests, CI — comes from `spring-project.md` §10–§12. **You must follow those rules here too.** This doc only adds what is *different* for a real-time, full-stack feature.
+6. If something is ambiguous, ask, then update this doc.
+
+---
+
+## 1. What you will build
+
+A standalone product called **voice-notes** with one feature: the user opens a page, presses a microphone button, speaks, and sees their words appear live. When they stop, the transcript is saved against their account and visible in a list.
+
+### User stories
+
+| # | As a…       | I want to…                                          | So that…                                |
+| - | ----------- | --------------------------------------------------- | --------------------------------------- |
+| 1 | guest       | sign up / log in with email + password              | I have a personal space for my notes    |
+| 2 | logged-in   | press a mic button and see live transcription        | I can dictate instead of typing         |
+| 3 | logged-in   | see interim words as I speak and finalised words once Google confirms | I trust the system isn’t lagging        |
+| 4 | logged-in   | stop recording and have the transcript saved as a “note” | I can come back to it later             |
+| 5 | logged-in   | list, view, and delete my own notes                 | I control my data                       |
+| 6 | logged-in   | rename a saved note                                 | I can organise them                     |
+
+### Out of scope (do not build)
+
+- Multi-tenancy.
+- Multiple language detection (English only).
+- Speaker diarisation.
+- File-upload transcription (only live microphone).
+- Real-time translation.
+- Mobile apps.
+
+If you think you need something not in the user stories, ask first.
+
+---
+
+## 2. Tech stack (non-negotiable)
+
+### 2.1 Backend (`voice-notes-api/`)
+
+| Layer              | Technology                                                       |
+| ------------------ | ---------------------------------------------------------------- |
+| Language           | Java 21                                                          |
+| Framework          | Spring Boot 3.5.x                                                |
+| Build              | Maven (`mvnw`)                                                   |
+| Real-time          | Spring WebSocket + **STOMP over SockJS**                         |
+| Speech provider    | **Google Cloud Speech-to-Text v1** (streaming API)               |
+| Persistence        | Spring Data JPA + Hibernate                                      |
+| Database           | PostgreSQL 16 (Docker for dev/test)                              |
+| Migrations         | Liquibase (formatted SQL)                                        |
+| Security           | Spring Security 6 + JWT (`jjwt` 0.12.x)                          |
+| Mapping            | MapStruct 1.6.x                                                  |
+| Boilerplate        | Lombok                                                           |
+| Validation         | Jakarta Bean Validation                                          |
+| API docs           | springdoc-openapi                                                |
+| Unit tests         | JUnit 5 + Mockito + AssertJ                                      |
+| Integration tests  | `@SpringBootTest` + MockMvc + **Testcontainers (PostgreSQL)** + a custom STOMP test client |
+| WebSocket tests    | `WebSocketStompClient` from `spring-messaging`                   |
+
+### 2.2 Frontend (`voice-notes-web/`)
+
+| Layer              | Technology                                                       |
+| ------------------ | ---------------------------------------------------------------- |
+| Framework          | **Next.js 15+ (App Router)**                                     |
+| Language           | TypeScript (strict mode on)                                      |
+| Package manager    | **pnpm**                                                          |
+| Styling            | Tailwind CSS                                                     |
+| UI primitives      | **shadcn/ui** (Radix-based) — match what we use in `dmclounge-frontend` |
+| Icons              | `lucide-react`                                                   |
+| WebSocket client   | `@stomp/stompjs` + `sockjs-client`                               |
+| Audio pipeline     | Web Audio API + **AudioWorklet** (PCM 16-bit @ 16 kHz)           |
+| State / data       | React Query (`@tanstack/react-query`) for REST                   |
+| Forms / validation | `react-hook-form` + `zod`                                        |
+| Auth               | JWT stored in httpOnly cookie (set by the Next.js route handler) |
+| Linting            | ESLint (Next config) + Prettier                                  |
+| Dead-code          | `knip`                                                           |
+| Tests              | **Jest** + **React Testing Library** (unit/component) + **Playwright** (e2e) |
+| Hooks linter       | `eslint-plugin-react-hooks`                                      |
+| Pre-commit         | Husky + lint-staged                                              |
+
+> Do **not** add other dependencies without approval. If you need one, justify it in the PR description.
+
+---
+
+## 3. System architecture
+
+```
+   ┌──────────────────────────┐         (1) HTTP /auth, /notes (JWT in cookie)
+   │   Browser — Next.js      │ ───────────────────────────────────────────►  ┌────────────────────────┐
+   │                          │                                                │                        │
+   │  • shadcn UI             │         (2) WS /ws  ?token=...                 │   Spring Boot API      │
+   │  • useSpeechToText hook  │ ◄═════════════════════════════════════════════►│                        │
+   │  • AudioWorklet (PCM     │         STOMP frames over SockJS               │  • REST controllers    │
+   │    16-bit, 16 kHz)       │                                                │  • SpeechController    │
+   │                          │ ── publish /app/speech (base64 PCM) ──────────►│    (@MessageMapping)   │
+   │                          │ ◄── subscribe /topic/speech.{userId} ─────────│  • JwtHandshake-       │
+   └──────────────────────────┘   INTERIM:..  FINAL:..  ERROR:..               │    Interceptor         │
+                                                                                │  • NoteService → JPA   │
+                                                                                └───────────┬────────────┘
+                                                                                            │
+                                                                              ┌─────────────┴────────────┐
+                                                                              │  Google Cloud Speech v1  │
+                                                                              │  StreamingRecognize      │
+                                                                              └──────────────────────────┘
+                                                                                            │
+                                                                              ┌─────────────┴────────────┐
+                                                                              │      PostgreSQL 16       │
+                                                                              │  (users, notes,          │
+                                                                              │   refresh_tokens)        │
+                                                                              └──────────────────────────┘
+```
+
+Audio flow (per chunk, ~64 ms):
+
+```
+mic → getUserMedia → AudioContext(16 kHz) → AudioWorklet (Float32 → Int16 PCM)
+    → base64 → STOMP /app/speech → SpeechController.receiveAudio
+    → BlockingQueue → ClientStream<StreamingRecognizeRequest>
+    → Google returns StreamingRecognizeResponse
+    → broadcast STOMP /topic/speech.{userId}  ("INTERIM:..."/"FINAL:...")
+    → React hook updates UI
+```
+
+---
+
+## 4. Backend project structure
+
+Root: `voice-notes-api/`. Package: `com.intern.voicenotes`.
+
+Mirror `backend/src/main/java/ai/dmclounge/backend/` *exactly* in layering style. Smaller scope, same shape:
+
+```
+src/main/java/com/intern/voicenotes/
+├── VoiceNotesApplication.java
+├── config/
+│   ├── SecurityConfig.java
+│   ├── WebSocketConfig.java         ← copy the structure of backend's WebSocketConfig
+│   ├── WebSocketSecurityConfig.java ← STOMP CONNECT JWT check
+│   ├── CorsConfig.java
+│   └── OpenApiConfig.java
+├── constants/
+│   ├── SpeechConstants.java         ← SAMPLE_RATE, STREAMING_LIMIT, IDLE_TIMEOUT, prefixes
+│   └── StompDestinations.java       ← "/app/speech", "/topic/speech.", etc.
+├── controller/
+│   ├── auth/AuthController.java
+│   ├── note/NoteController.java
+│   └── speech/SpeechController.java ← @Controller (STOMP), not @RestController
+├── dto/
+│   ├── auth/{LoginRequest,RegisterRequest,LoginResponse,UserResponse}.java
+│   └── note/{NoteRequest,NoteResponse,RenameNoteRequest}.java
+├── entity/
+│   ├── BaseEntity.java
+│   ├── User.java
+│   ├── RefreshToken.java
+│   └── Note.java
+├── enums/
+│   └── TranscriptEventType.java     ← INTERIM, FINAL, ERROR, STREAM_CLOSED, STOP
+├── exceptions/
+│   ├── AppException.java
+│   ├── DataNotFoundException.java
+│   ├── UnauthorizedException.java
+│   ├── SpeechProviderException.java
+│   └── GlobalExceptionHandler.java
+├── mapper/
+│   └── NoteMapper.java
+├── repository/
+│   ├── UserRepository.java
+│   ├── RefreshTokenRepository.java
+│   └── NoteRepository.java
+├── security/
+│   ├── JwtUtil.java
+│   ├── JwtAuthenticationFilter.java
+│   ├── JwtHandshakeInterceptor.java ← copy from backend, simplified (no tenant)
+│   ├── CustomUserDetailsService.java
+│   └── SecurityUtil.java
+├── service/
+│   ├── auth/{AuthService,AuthServiceImpl}.java
+│   ├── note/{NoteService,NoteServiceImpl}.java
+│   └── speech/
+│       ├── SpeechSessionManager.java
+│       ├── SpeechSession.java          ← inner-class-style holder, see reference
+│       ├── SpeechProvider.java         ← INTERFACE
+│       ├── GoogleSpeechProvider.java   ← real impl
+│       └── MockSpeechProvider.java     ← dev/test impl (no Google calls)
+└── util/
+    ├── AudioCodec.java                  ← Base64 ↔ byte[]
+    └── ClockProvider.java               ← injected wrapper around Instant.now()
+
+src/main/resources/
+├── application.yml
+├── application-dev.yml
+├── application-test.yml
+└── db/changelog/
+    ├── db.changelog-master.xml
+    ├── 0001_initial_schema.sql       ← users, refresh_tokens, notes
+    └── 0002_seed_dev_user.sql        ← context="dev"
+```
+
+**Important style rules (same as `spring-project.md` §3, repeated for emphasis):**
+
+- Controllers only do HTTP / STOMP plumbing — **no business logic**.
+- `SpeechController` is a `@Controller` (not `@RestController`) because STOMP `@MessageMapping` methods don’t return HTTP bodies.
+- The Google Speech client lives behind a `SpeechProvider` interface. Tests use `MockSpeechProvider`. **Never** call Google from a unit test.
+- Sessions are managed in `SpeechSessionManager`, not inside the controller. The controller delegates.
+
+---
+
+## 5. Frontend project structure
+
+Root: `voice-notes-web/`. Match the conventions visible in `dmclounge-frontend/src/`.
+
+```
+voice-notes-web/
+├── src/
+│   ├── app/
+│   │   ├── (auth)/login/page.tsx
+│   │   ├── (auth)/register/page.tsx
+│   │   ├── (app)/notes/page.tsx          ← list of notes
+│   │   ├── (app)/notes/[id]/page.tsx     ← single-note view
+│   │   ├── (app)/record/page.tsx         ← the live transcription page
+│   │   ├── layout.tsx
+│   │   └── api/                          ← Next.js route handlers for cookie-based auth proxy
+│   ├── components/
+│   │   ├── shared/
+│   │   │   └── SpeechToText.tsx          ← copy the structure of dmclounge-frontend version
+│   │   ├── notes/
+│   │   │   ├── NoteList.tsx
+│   │   │   ├── NoteCard.tsx
+│   │   │   └── NoteEditor.tsx
+│   │   └── ui/                            ← shadcn-generated primitives
+│   ├── hooks/
+│   │   ├── use-speech-to-text.ts          ← THE hook (see §7.2)
+│   │   ├── use-speech-to-text-input.ts    ← convenience wrapper for an input field
+│   │   ├── use-auth.ts
+│   │   └── use-notes.ts                   ← React Query queries/mutations
+│   ├── lib/
+│   │   ├── api.ts                         ← axios instance with interceptors
+│   │   ├── websocket/
+│   │   │   ├── stompClient.ts             ← thin wrapper around @stomp/stompjs
+│   │   │   └── utils.ts                   ← MessageDeduplicator, constants
+│   │   └── audio/
+│   │       ├── pcmWorklet.ts              ← exports the worklet code as a string
+│   │       └── audioStream.ts             ← getUserMedia + AudioContext setup
+│   ├── types/
+│   │   ├── auth.ts
+│   │   ├── note.ts
+│   │   └── speech.ts                      ← TranscriptEvent union, message shapes
+│   ├── constants/
+│   │   └── speech.ts                      ← SAMPLE_RATE, WORKLET_NAME, STOMP_DESTINATIONS
+│   ├── utils/
+│   │   ├── base64.ts
+│   │   └── auth-utils.ts
+│   └── middleware.ts                       ← route guarding via the auth cookie
+├── public/
+├── tests/
+│   └── e2e/                                ← Playwright tests
+├── jest.config.js
+├── jest.setup.ts
+├── playwright.config.ts
+├── tailwind.config.ts
+├── tsconfig.json
+└── package.json
+```
+
+Style rules:
+
+- **No `any`.** TypeScript `strict: true`. `noUncheckedIndexedAccess: true`.
+- **No business logic in components.** Components render; hooks do the work; `lib/` has pure helpers.
+- **Server Components** by default. Mark `'use client'` only where you need state, refs, or browser APIs.
+- **One default export per file.** Component file name = component name.
+- **Tailwind** for layout; no inline styles. Co-locate small variants with `class-variance-authority` if it gets messy.
+- **No global state libraries.** React Query for server state; local `useState`/`useReducer` for UI. If you reach for Redux/Zustand, stop and ask.
+
+---
+
+## 6. REST contract (the easy part)
+
+Base path: `/api/v1`.
+
+| Method | Path                          | Auth     | Description                              |
+| ------ | ----------------------------- | -------- | ---------------------------------------- |
+| POST   | `/api/v1/auth/register`       | Public   | Create account                           |
+| POST   | `/api/v1/auth/login`          | Public   | Returns `{accessToken, refreshToken}`    |
+| POST   | `/api/v1/auth/refresh`        | Public   | New access token                         |
+| POST   | `/api/v1/auth/logout`         | Required | Revoke refresh token                     |
+| GET    | `/api/v1/auth/me`             | Required | Current user profile                    |
+| GET    | `/api/v1/notes`               | Required | Paginated list of caller’s notes         |
+| GET    | `/api/v1/notes/{id}`          | Required | Single note (must belong to caller)      |
+| POST   | `/api/v1/notes`               | Required | Persist a transcript as a note (server-side, from a finished recording) |
+| PATCH  | `/api/v1/notes/{id}`          | Required | Rename                                   |
+| DELETE | `/api/v1/notes/{id}`          | Required | Delete                                   |
+
+- All non-auth endpoints require `Authorization: Bearer <token>` **and** ownership.
+- Error envelope: same as `spring-project.md` §5.7 (`timestamp, status, error, code, message, path, fieldErrors`).
+- Pagination response same shape as `spring-project.md` §5.7.
+
+---
+
+## 7. WebSocket / STOMP contract (the important part)
+
+> This section is the contract between Backend and Frontend. **Do not** change it without updating both sides in the same PR.
+
+### 7.1 Endpoint & framing
+
+- STOMP endpoint: `GET /ws` with SockJS fallback.
+- **Authentication on handshake:** JWT passed as `?token=<accessToken>` query string (because browsers can’t set custom headers on the WS handshake). The server must also accept `Authorization: Bearer` if present (used by Postman/Newman). Validate in `JwtHandshakeInterceptor` — see `backend/.../WebSocketConfig.java` for the exact pattern. Reject with HTTP 401 if missing/invalid.
+- Broker prefixes (set in `WebSocketConfig`):
+  - `app` — client → server (e.g. `/app/speech`).
+  - `topic` — server → many clients (we use `/topic/speech.{userId}` so each user only sees their own transcripts).
+  - `queue` — server → one client (reserved for future direct messages).
+- Heartbeats: incoming 25 s, outgoing 25 s. Disconnect delay 5 s.
+- Transport limits: message size 8 MB, send buffer 16 MB, send time 120 s.
+
+### 7.2 Audio frame format (client → server)
+
+| Field     | Value                                                                 |
+| --------- | --------------------------------------------------------------------- |
+| Encoding  | **Signed 16-bit little-endian PCM** (LINEAR16)                        |
+| Channels  | 1 (mono)                                                              |
+| Sample rate | **16 000 Hz**                                                       |
+| Chunk size| 1024 samples (~64 ms)                                                  |
+| Transport | base64-encoded string sent as the STOMP body to `/app/speech`         |
+
+If you want to send less often, batch ≤ 4 worklet chunks per STOMP message — never more than 8 KB raw bytes per frame.
+
+### 7.3 Control messages (client → server)
+
+| Destination          | Body            | Effect                                          |
+| -------------------- | --------------- | ----------------------------------------------- |
+| `/app/speech`        | base64 PCM      | Append audio to the current session             |
+| `/app/speech/stop`   | `"stop"`        | Gracefully close the current session            |
+| `/app/speech/test`   | any string      | Echoes a `TEST: connection ok` to the user      |
+
+### 7.4 Transcript events (server → client)
+
+Topic: `/topic/speech.{userId}` (the user id is the JWT `sub` claim — never trust the client to send it).
+
+Bodies are plain strings with a prefix. **Do not** invent new prefixes without updating this table.
+
+| Prefix          | Body example                       | Meaning                                                                 |
+| --------------- | ---------------------------------- | ----------------------------------------------------------------------- |
+| `INTERIM:`      | `INTERIM:hello wor`                | Provisional text from the provider; will be replaced.                   |
+| `FINAL:`        | `FINAL:Hello world.`               | Stable, punctuated chunk; append to the running transcript.             |
+| `ERROR:`        | `ERROR:Rate limit exceeded`        | Recoverable failure; the session is over until the client restarts.    |
+| `STREAM_CLOSED:`| `STREAM_CLOSED:graceful stop`      | Server cleanly ended the session.                                       |
+| `STOP:`         | `STOP:graceful stop requested`    | Server acknowledges a client `/app/speech/stop`.                        |
+| `TEST:`         | `TEST: connection ok`              | Health-check echo.                                                      |
+
+> A future-you will hate string prefixes. **Do not** "fix" this for now — keep parity with the reference implementation. We will migrate to JSON envelopes in a later iteration (which will be your follow-up ticket).
+
+### 7.5 Session lifecycle (server-side rules)
+
+- A session is keyed by the **authenticated user id**, never a client-provided id.
+- One active session per user. A second `/app/speech` while a session is active appends to the same session.
+- **5-minute streaming limit.** Google’s streaming API caps at ~5 minutes; the server must close the upstream and seamlessly start a new one without dropping the client subscription. Send a final `INTERIM:`/`FINAL:` before the rollover so the user sees no gap.
+- **8-second idle timeout.** If no audio frame arrives for 8 s, close the upstream and emit `STREAM_CLOSED:idle`.
+- Concurrency: use `ConcurrentHashMap<userId, SpeechSession>` + an `AtomicBoolean isRunning` per session. **No** `synchronized` blocks larger than 5 lines.
+
+---
+
+## 8. Data model & Liquibase
+
+```sql
+users (id PK, email UNIQUE, password_hash, first_name, last_name,
+       enabled, created_at, updated_at)
+
+refresh_tokens (id PK, user_id FK, token_hash UNIQUE, expires_at,
+                revoked, created_at)
+
+notes (id PK, user_id FK, title, transcript_text, duration_ms,
+       language_code DEFAULT 'en-US', created_at, updated_at)
+```
+
+Rules (same as `spring-project.md` §7):
+
+- `spring.jpa.hibernate.ddl-auto=validate`. **Always.**
+- Every change is a new sequentially-numbered `db/changelog/NNNN_*.sql` with a `--liquibase formatted sql` header, a `--changeset` id, and a `--rollback` section.
+- Indexes on `users.email`, `refresh_tokens.token_hash`, `notes.user_id`, `notes.created_at`.
+- Seed a dev user only via a `context="dev"` changelog.
+
+---
+
+## 9. Phased plan (Day 1 → Day 18)
+
+> Each phase ends with **one PR per affected track**. Both PRs must be merged before you start the next phase. Use the universal per-phase requirements from `spring-project.md` §8 (dedicated branch, Conventional Commits, PR template, Postman update for any HTTP change, CI green, rebased + squash-merged).
+
+### Phase 1 — Bootstrap both projects (Day 1–2)
+
+**Backend** (`voice-notes-api/`):
+- [ ] Spring Initializr scaffold with Java 21, Spring Boot 3.5.x.
+- [ ] Dependencies from §2.1 (and nothing else).
+- [ ] Package skeleton per §4.
+- [ ] `GET /api/v1/ping` returns `{"message":"pong"}`.
+- [ ] Docker Compose at the repo root brings up Postgres + the app.
+- [ ] `.gitignore`, `.github/pull_request_template.md`, `.github/workflows/ci.yml`, `.githooks/pre-commit` committed (see `spring-project.md` §11.6, §11.7, §11.9).
+- [ ] `postman/voice-notes-api.postman_collection.json` with the Ping request + a green Newman run.
+
+**Frontend** (`voice-notes-web/`):
+- [ ] `pnpm create next-app@latest` with TS, App Router, Tailwind, ESLint.
+- [ ] Add shadcn/ui (`Button`, `Input`, `Textarea`, `Tooltip`, `Card`, `Sonner`).
+- [ ] Add Husky + lint-staged: pre-commit runs `pnpm lint` + `pnpm check`.
+- [ ] Add Jest + RTL + Playwright. `pnpm test` and `pnpm e2e` work on an empty suite.
+- [ ] `app/page.tsx` renders “voice-notes — phase 1 ok”.
+- [ ] CI workflow runs `pnpm install --frozen-lockfile && pnpm lint && pnpm check && pnpm test`.
+
+Both apps start with `docker compose up`.
+
+### Phase 2 — Auth (backend) (Day 3–4)
+
+- [ ] `users`, `refresh_tokens` tables via Liquibase.
+- [ ] `User`, `RefreshToken` entities; repositories.
+- [ ] `JwtUtil`, `CustomUserDetailsService`, `JwtAuthenticationFilter`, `SecurityConfig` (stateless, CSRF off, CORS on for `http://localhost:3000`).
+- [ ] `AuthController` + `AuthService` covering register / login / refresh / logout / me.
+- [ ] Bean Validation on all request DTOs.
+- [ ] `GlobalExceptionHandler` returning the standard envelope.
+- [ ] Unit tests for `AuthService`, `JwtUtil`.
+- [ ] Integration tests covering register → login → call `/me` → refresh → logout → token rejected.
+- [ ] Postman collection updated: full Auth folder with `pm.test` saving `accessToken` (see `spring-project.md` §12.4).
+
+### Phase 3 — Auth (frontend) (Day 5–6)
+
+- [ ] Login + Register pages using `react-hook-form` + `zod`.
+- [ ] `lib/api.ts` axios instance with a response interceptor that refreshes once on 401.
+- [ ] Next.js route handlers under `app/api/auth/*` that proxy to the backend and set the access token in an **httpOnly, SameSite=Lax, Secure (in prod)** cookie. Never store the JWT in `localStorage`.
+- [ ] `middleware.ts` protects `/notes/*` and `/record` — unauthenticated → redirect to `/login`.
+- [ ] `useAuth` hook + `<AuthProvider>` with React Query.
+- [ ] Component tests for the login form (valid submit, invalid email, server error).
+- [ ] One Playwright e2e: register → land on `/record`.
+
+### Phase 4 — Notes CRUD (Day 7–8)
+
+**Backend:**
+- [ ] `notes` table via Liquibase; `Note` entity; `NoteRepository` (custom `findByUserId` with `Pageable`).
+- [ ] `NoteService` enforces ownership in **every** method (`getCurrentUserId()` from `SecurityUtil`).
+- [ ] `NoteController` with `@PreAuthorize("isAuthenticated()")`.
+- [ ] Unit tests for ownership: a user accessing another user’s note → `UnauthorizedException` → 403.
+- [ ] Integration tests for 200/400/401/403/404 per endpoint.
+- [ ] Postman folder for Notes; success + 403/404 examples saved.
+
+**Frontend:**
+- [ ] `/notes` list with React Query (paginated, search by title).
+- [ ] `/notes/[id]` view + rename + delete.
+- [ ] Optimistic update on rename; rollback on error.
+- [ ] Component tests for `NoteList` (empty state, loaded, error).
+
+### Phase 5 — WebSocket + JWT handshake (backend skeleton) (Day 9)
+
+- [ ] `WebSocketConfig` per §7 with `JwtHandshakeInterceptor`.
+- [ ] STOMP CONNECT also re-validated inside `WebSocketSecurityConfig` (defence in depth).
+- [ ] Echo controller: `@MessageMapping("/echo")` echoes payload to `/topic/echo.{userId}`.
+- [ ] Integration test using `WebSocketStompClient` + Testcontainers: connect with a valid JWT → publish → receive on user-scoped topic.
+- [ ] Negative integration tests: connect with no token → 401; connect with expired token → 401.
+
+### Phase 6 — Audio capture in the browser (frontend skeleton) (Day 10–11)
+
+- [ ] `lib/audio/audioStream.ts` requests `getUserMedia({ audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })`. Handle the permission-denied path with a user-friendly UI.
+- [ ] `lib/audio/pcmWorklet.ts` exports the same Float32 → Int16 PCM worklet shown in the reference (`dmclounge-frontend/src/hooks/use-speechToText.ts`). 1024-sample chunks.
+- [ ] `lib/websocket/stompClient.ts` connects to `${API_BASE_URL}/ws?token=...` with `@stomp/stompjs` + SockJS, with retry/backoff identical to the reference.
+- [ ] `/record` page renders a mic button (mirroring `components/shared/SpeechToText.tsx`) that, on press, captures audio and **sends to `/app/echo`** (we wire `/app/speech` in Phase 7). Confirm round-trip in the browser console.
+- [ ] Hook tests: mock `MediaDevices.getUserMedia`, mock `AudioContext`/`AudioWorkletNode`, assert that pressing record dispatches `webSocketService.send` calls.
+
+### Phase 7 — Speech provider integration (backend) (Day 12–13)
+
+- [ ] `SpeechProvider` interface with two methods: `start(callback)` and `submit(byte[] pcm)` and `stop()`.
+- [ ] `MockSpeechProvider` returns `INTERIM:` and `FINAL:` events on a timer — used in dev (`spring.profiles.active=dev,mock-speech`) and **all** tests.
+- [ ] `GoogleSpeechProvider` uses `com.google.cloud.speech.v1.SpeechClient` with `StreamingRecognitionConfig` per §7.2 (LINEAR16, 16 000 Hz, en-US, `enableAutomaticPunctuation=true`, `interimResults=true`). Credentials path from `GOOGLE_APPLICATION_CREDENTIALS` env var; fail fast if missing on the prod profile.
+- [ ] `SpeechSessionManager` owns `ConcurrentHashMap<Long, SpeechSession>` + a `ScheduledExecutorService`.
+- [ ] `SpeechController.receiveAudio` does **only**: extract user id from `Principal`, base64-decode, hand to `SpeechSessionManager`. Push transcript events to `SimpMessagingTemplate.convertAndSendToUser(userId, "/topic/speech", body)`.
+- [ ] Streaming-limit rollover (5 min) and idle timeout (8 s) implemented and unit-tested with a fake `Clock`.
+- [ ] Integration tests using `MockSpeechProvider`: STOMP-connect, send PCM frames, assert correct sequence of `INTERIM:`/`FINAL:`/`STREAM_CLOSED:` events on the user topic.
+
+### Phase 8 — Live transcription UI (frontend) (Day 14–15)
+
+- [ ] `useSpeechToText` hook implemented per the reference (`dmclounge-frontend/src/hooks/use-speechToText.ts`) — typing animation included.
+- [ ] `useSpeechToTextInput` wrapper for use in any input/textarea.
+- [ ] `/record` page shows a live transcript area, mic toggle button with the same visual states as the reference (idle / recording / processing), error toast on `ERROR:` events.
+- [ ] On stop: show a "Save" button → POST `/api/v1/notes` → redirect to `/notes/{id}`.
+- [ ] Component test: simulate STOMP messages `INTERIM:hello`, `FINAL:Hello world.` → DOM shows `Hello world.`.
+- [ ] Playwright e2e (using `MockSpeechProvider` in the backend): login → open `/record` → click mic → assert transcript text appears → click stop → assert saved note shows on `/notes`.
+
+### Phase 9 — Hardening (Day 16–17)
+
+- [ ] Backend rate-limits `/api/v1/auth/login` to 5 attempts / min / IP. Document the in-memory limitation.
+- [ ] Backend rate-limits new WebSocket sessions to 1 per user / 2 s (prevent thrash).
+- [ ] Backend structured JSON logging in prod profile; correlation id added to MDC for both REST and WebSocket sessions.
+- [ ] Frontend `Sentry` wired (or a TODO with a documented placeholder if no DSN available).
+- [ ] Both apps: JaCoCo / Jest coverage thresholds enforced. **BE:** services 80%, mappers 90%, controllers 70%. **FE:** statements 70%, branches 60%, hooks 85%.
+- [ ] OpenAPI/Swagger UI fully populated, including the WebSocket protocol section (a Markdown page committed under `docs/websocket.md`).
+- [ ] `README.md` in each project end-to-end (setup, run, env vars, demo gif).
+
+### Phase 10 — Docs + cut v1.0.0 (Day 18)
+
+- [ ] `LEARNINGS.md` filled in for every phase.
+- [ ] Tag `v1.0.0` in both repos; generate `CHANGELOG.md`.
+- [ ] 20-minute walkthrough scheduled with the team.
+
+---
+
+## 10. Testing requirements
+
+> If a phase merges without tests for the code it introduces, it gets reverted. Same rule as `spring-project.md` §9.
+
+### 10.1 Backend — unit (`src/test/java/.../unit/`)
+
+- JUnit 5 + Mockito + AssertJ. No Spring context.
+- For each service method: happy path + every business-rule failure + every ownership failure.
+- `JwtUtil`: signing, parsing valid, expired, tampered, wrong-signature.
+- `SpeechSessionManager`:
+  - Two concurrent users get isolated sessions.
+  - Idle timeout closes the session after the configured duration (use an injected `Clock`).
+  - 5-minute rollover triggers a clean restart without losing the user subscription.
+- `MockSpeechProvider`: emits the expected event sequence.
+
+### 10.2 Backend — integration (`src/test/java/.../integration/`)
+
+- `@SpringBootTest(webEnvironment = RANDOM_PORT)` + Testcontainers Postgres. **H2 banned.**
+- `@ActiveProfiles("test")` swaps in `MockSpeechProvider` via `@Profile("!prod")`.
+- REST tests: 200/400/401/403/404 per endpoint, error envelope shape, pagination shape.
+- **STOMP tests** using `WebSocketStompClient`:
+  - Connect with valid JWT in `?token=` → succeed.
+  - Connect with no/expired token → handshake fails with 401.
+  - Publish PCM frames to `/app/speech` → receive `INTERIM:`/`FINAL:`/`STREAM_CLOSED:` in order on `/topic/speech.{userId}`.
+  - User A cannot subscribe to User B's topic — assert no leakage.
+  - Idle-timeout integration test using a sped-up `Clock` bean.
+
+### 10.3 Frontend — unit / component (`tests/unit/`)
+
+- Jest + React Testing Library. **No** snapshot tests as primary assertions.
+- Test naming: `it('renders X when Y')`, `it('calls onSave when the user clicks Save')`.
+- Hook tests use `@testing-library/react`'s `renderHook` (or `act` + a host component).
+- Mock the WebSocket layer with a fake `StompClient` (do **not** open real sockets in unit tests).
+- Mock `navigator.mediaDevices.getUserMedia` and `AudioContext` via `jest.setup.ts`.
+- Cover at minimum:
+  - `useSpeechToText`: handles `INTERIM:`, `FINAL:`, `ERROR:`, `STREAM_CLOSED:` correctly.
+  - `useSpeechToText`: cleanup on unmount disconnects worklet, closes context, stops tracks.
+  - `<SpeechToTextInput />`: button toggles recording state; tooltip shows correct label.
+  - Login/Register forms: validation, success, server error.
+
+### 10.4 Frontend — e2e (`tests/e2e/`)
+
+- Playwright, Chromium only (we don’t support Safari in v1).
+- Run against `docker compose up` (backend in `mock-speech` profile).
+- Each spec is **independent** — sets up its own user via the API, tears down at the end.
+- Cover:
+  - register → land on `/record`.
+  - record → stop → note saved → visible on `/notes`.
+  - rename note → reload → name persisted.
+  - delete note → no longer in the list.
+
+### 10.5 Coverage
+
+- BE: `mvn verify` → JaCoCo report. Build fails below thresholds in §9-Phase 9.
+- FE: `pnpm test --coverage` → enforced via Jest `coverageThreshold` in `jest.config.js`.
+
+---
+
+## 11. Code quality & engineering standards
+
+Both tracks must follow `spring-project.md` §10 in full. The additions / specifics for this project:
+
+### 11.1 Backend additions
+
+- **Never block the STOMP worker thread.** Heavy work (Google streaming) runs on the `ScheduledExecutorService`. The `@MessageMapping` method must return in < 5 ms.
+- **Never log raw audio.** Don’t log base64 chunks. Don’t log decoded bytes. Log frame counts and sizes.
+- **Inject a `Clock` bean** (`Clock.systemUTC()` in prod, fixed in tests). Never call `Instant.now()` directly inside services.
+- **Backpressure:** `BlockingQueue<byte[]>` has a fixed capacity of 512. If it’s full, drop the oldest frame and increment a `Micrometer` counter `voicenotes.audio.dropped`. Tests must assert this happens under load.
+- **No `Thread.sleep`** in production code. Use `ScheduledExecutorService` or `Awaitility` in tests only.
+
+### 11.2 Frontend additions
+
+- **TypeScript strict + `noUncheckedIndexedAccess: true`.**
+- **No `any` and no `as` casts** without an inline `// @ts-expect-error` comment that explains why.
+- **All audio resources cleaned up** in a single `cleanup()` function called from both `stopSpeechRecording` and the `useEffect` cleanup. Memory leaks here are immediate user-perceptible bugs (the red mic light stays on).
+- **No business logic in `'use client'` page components** — pages compose hooks and components.
+- **All network code in `lib/`** — components never call `fetch`/`axios` directly.
+- **Accessibility:** every interactive element has an accessible name (`aria-label` on icon-only buttons). The mic state is announced to screen readers via `aria-live="polite"`.
+- **No magic strings** for STOMP destinations or prefixes; import from `constants/speech.ts`.
+- **Image / asset budget:** total JS bundle for `/record` must stay under 250 KB gzipped (check with `next build`’s output).
+
+### 11.3 Lint / format
+
+- BE: Spotless (Google Java Format), Checkstyle (Google), SpotBugs, PMD — all blocking.
+- FE: ESLint (Next config + `@typescript-eslint`, `eslint-plugin-react-hooks`, `jsx-a11y`), Prettier, Knip (no unused exports). All blocking.
+
+---
+
+## 12. Security checklist (applies to every PR)
+
+- [ ] JWT secret comes from `JWT_SECRET` env var. App fails fast if missing.
+- [ ] Access token TTL ≤ 15 min; refresh token TTL ≤ 7 days; refresh tokens stored **hashed**.
+- [ ] WebSocket handshake **and** STOMP CONNECT both validate the JWT (defence in depth).
+- [ ] User can never subscribe to another user’s topic — enforced by using `/user/queue/...` or by suffixing the topic with `{userId}` and validating in `WebSocketSecurityConfig`.
+- [ ] No secrets / tokens / audio in logs.
+- [ ] CORS allow-list is restrictive; no `*`.
+- [ ] Frontend cookie: `httpOnly`, `SameSite=Lax`, `Secure` in prod.
+- [ ] Rate limiting on `/auth/login` and on new WS sessions.
+- [ ] OWASP API Security Top 10 reviewed; document any partially-mitigated items in `SECURITY.md`.
+
+---
+
+## 13. Git workflow & version control
+
+Reuse **all** of `spring-project.md` §11 verbatim, with these clarifications because there are two repos:
+
+- **Two repos, two CI pipelines, two PR streams.** Each repo has its own `main` with branch protection.
+- Cross-repo coordinated changes (e.g. changing the STOMP prefix) must be **linked**: open both PRs at the same time and reference the other in each description. Neither merges alone.
+- Branch names include the track prefix: `feat/be/phase-7-google-speech`, `feat/fe/phase-8-live-transcript`.
+- Conventional Commit `scope` uses the module name: `feat(speech): roll over after 5-minute streaming limit`, `feat(record-page): show interim transcript`.
+- Tag `v1.0.0` in **both** repos at Phase 10.
+
+---
+
+## 14. Postman + WebSocket testing
+
+### 14.1 HTTP / REST (Postman)
+
+Follow `spring-project.md` §12 exactly. The collection lives at `voice-notes-api/postman/voice-notes-api.postman_collection.json`. Folder structure:
+
+```
+Voice Notes API
+├── Auth          (Register, Login, Refresh, Me, Logout)
+├── Notes         (List, Get by id, Create, Rename, Delete)
+└── Health        (Ping, Actuator)
+```
+
+Each request: description + headers + body + success example + at least one error example + `pm.test` assertions. The E2E folder runs: Register → Login → Create Note → Rename → Delete.
+
+Newman runs in CI; failures block the PR.
+
+### 14.2 WebSocket / STOMP
+
+Postman doesn’t natively run STOMP-over-SockJS. Cover the WS contract in two ways:
+
+1. **Postman raw-WS request** to `ws://localhost:8080/ws/websocket` (the raw WebSocket endpoint that SockJS exposes when the transport is `websocket`). Save example STOMP frames as text:
+   - `CONNECT` frame with `Authorization: Bearer ...`.
+   - `SUBSCRIBE` to `/user/topic/speech`.
+   - `SEND` to `/app/speech/test` with body `"hi"` → expect `TEST: connection ok`.
+   Document the frames in `docs/websocket.md`.
+2. **Automated**: the JUnit `WebSocketStompClient` integration tests are the source of truth and run in CI.
+
+For ad-hoc manual debugging, recommend the **STOMP WebSocket Test Page** from Spring docs or [stomp.js Playground]. Put a one-paragraph “How to test the WS endpoint by hand” in `README.md`.
+
+---
+
+## 15. Running both projects locally
+
+```bash
+# from the repo root that contains voice-notes-api/ and voice-notes-web/
+cp voice-notes-api/.env.example  voice-notes-api/.env
+cp voice-notes-web/.env.example  voice-notes-web/.env.local
+
+# one command, both services + postgres:
+docker compose up --build
+
+# OR run them on the host:
+( cd voice-notes-api && ./mvnw spring-boot:run -Dspring-boot.run.profiles=dev,mock-speech ) &
+( cd voice-notes-web && pnpm install && pnpm dev ) &
+```
+
+URLs:
+
+- Frontend: <http://localhost:3000>
+- Backend REST: <http://localhost:8080/api/v1>
+- Swagger UI: <http://localhost:8080/swagger-ui.html>
+- STOMP / SockJS: `ws://localhost:8080/ws`
+
+Test commands:
+
+```bash
+# backend
+cd voice-notes-api && ./mvnw verify
+
+# frontend (unit + component)
+cd voice-notes-web && pnpm test --coverage
+
+# e2e (requires backend up in mock-speech profile)
+cd voice-notes-web && pnpm e2e
+```
+
+---
+
+## 16. What you will be graded on (PR review rubric)
+
+Same 11-point rubric from `spring-project.md` §14, plus three voice-input-specific items inserted at #7:
+
+1. **Matches this document** — deviations justified.
+2. **Layering** — controllers thin, services do the work, no entity leaks.
+3. **Security** — JWT enforced on REST **and** WebSocket; per-user topic isolation.
+4. **Migrations** — Liquibase only, `ddl-auto=validate`, rollback present.
+5. **Tests** — unit + integration (BE) and unit + e2e (FE), negative paths covered.
+6. **Error handling** — every REST error through `GlobalExceptionHandler`; every WS error emitted as `ERROR:…` on the user topic.
+7. **Real-time correctness** — `INTERIM:` / `FINAL:` ordering, idle timeout, 5-minute rollover, backpressure all observably correct.
+8. **Audio pipeline hygiene** — getUserMedia tracks stopped, AudioContext closed, AudioWorkletNode disconnected, no “mic stays on” bugs.
+9. **Postman** — collection updated, examples saved, `newman` green.
+10. **Git hygiene** — one feature per branch (track-prefixed), Conventional Commits, no secrets, rebased on `main`.
+11. **Code quality + accessibility** — Clean Code, no `any`, ARIA on interactive controls, bundle budget respected.
+
+Failing any of (2), (3), (4), (5), (7), (8), (9), (10) = blocked PR.
+
+---
+
+## 17. Learning order — what to read before each phase
+
+Mandatory reading **before** the phase starts:
+
+- **Phase 1** — Spring Boot *Getting Started*; Next.js docs *Project structure*, *App Router*; Pro Git ch 1–3.
+- **Phase 2** — Spring Security 6 *Architecture*; `jjwt` README; OWASP JWT cheat sheet.
+- **Phase 3** — Next.js *Route Handlers*, *Middleware*; `react-hook-form` + `zod`; **why we use httpOnly cookies, not localStorage** (OWASP top 10).
+- **Phase 4** — Spring Data JPA *Pagination & Sorting*; React Query *Mutations* and *Optimistic updates*.
+- **Phase 5** — Spring docs *WebSocket support* and *STOMP support*; the source of `backend/.../WebSocketConfig.java`.
+- **Phase 6** — MDN *Web Audio API*, *AudioWorklet*, *MediaStream Recording*; `@stomp/stompjs` README; `sockjs-client` README; the source of `dmclounge-frontend/src/hooks/use-speechToText.ts`.
+- **Phase 7** — Google Cloud Speech-to-Text *Streaming Recognize* docs; the source of `backend/.../SpeechController.java`.
+- **Phase 8** — React *useRef* and *requestAnimationFrame*; the typing-animation in the reference hook.
+- **Phase 9** — Spring Boot Actuator; Sentry Next.js docs; OWASP API Top 10.
+- **Phase 10** — Conventional Commits, SemVer.
+
+Write 3 things you learned per phase in `LEARNINGS.md` at each repo root.
+
+---
+
+## 18. Definition of Done
+
+- [ ] All 10 phases merged (with cross-repo PRs linked).
+- [ ] Every REST endpoint in §6 implemented, secured, documented in Swagger **and** Postman.
+- [ ] STOMP contract from §7 implemented exactly; documented in `docs/websocket.md`.
+- [ ] `docker compose up --build` brings the whole system up from a clean machine.
+- [ ] You can demo on a fresh laptop: register → log in → record 30 s of speech → see live transcript → save → reload → note still there.
+- [ ] `mvn verify` green; `pnpm test --coverage` green; `pnpm e2e` green; Newman green.
+- [ ] JaCoCo + Jest coverage thresholds met.
+- [ ] No dependency added beyond §2 (or every extra is justified in the README).
+- [ ] No `TODO`/`FIXME` left without a tracking issue.
+- [ ] Both repos tagged `v1.0.0` with `CHANGELOG.md`.
+- [ ] `LEARNINGS.md` filled in for every phase, both tracks.
+- [ ] You can give a 20-minute walkthrough — backend audio pipeline + frontend audio pipeline — without notes.
+
+---
+
+## 19. Reference (source of truth for conventions)
+
+When in doubt about a pattern, **read these first** and copy the style — not the business logic:
+
+| Need to figure out…                          | Read…                                                                                                  |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Spring package layout, naming, exceptions    | `backend/src/main/java/ai/dmclounge/backend/`                                                          |
+| STOMP controller for streaming audio         | `backend/src/main/java/ai/dmclounge/backend/controller/speech/SpeechController.java`                   |
+| WebSocket config with JWT handshake          | `backend/src/main/java/ai/dmclounge/backend/config/WebSocketConfig.java`                               |
+| Liquibase formatted SQL changelogs           | `backend/src/main/resources/db/changelog/*.sql`                                                        |
+| Next.js layout / hooks / shadcn usage        | `dmclounge-frontend/src/`                                                                              |
+| Web Audio + AudioWorklet capture, STOMP send | `dmclounge-frontend/src/hooks/use-speechToText.ts`                                                     |
+| Speech-to-text input component               | `dmclounge-frontend/src/components/shared/SpeechToText.tsx`                                            |
+| STOMP client wiring (SockJS + JWT)           | `dmclounge-frontend/src/lib/websocket/tenantAwareWebSocket.ts`                                         |
+
+That is the **source of truth** for our conventions on this project. Copy the style, simplify the scope.
+Explicar
